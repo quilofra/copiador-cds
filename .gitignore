@@ -1,0 +1,11 @@
+# Compilación
+App/.build/
+App/build/
+__pycache__/
+*.pyc
+
+# Registro de ejecución: lleva los nombres de tus discos
+registro.log
+
+# macOS
+.DS_Store
