@@ -130,6 +130,11 @@ enum Ajustes {
     static let pasadas = 3                 // pasadas completas sobre los ficheros dañados
     static let trozo = 1 << 20             // 1 MB
 
+    /// Fichero que se deja dentro de la carpeta de un CD cuando algo salió dañado,
+    /// con la lista de esos ficheros. Sirve para que, si vuelves a meter ese disco,
+    /// se reintenten SOLO esos en vez de decir "duplicado" y no tocar nada.
+    static let marcadorDanados = ".copiador-danados.txt"
+
     static let ignorar: Set<String> = [
         ".Spotlight-V100", ".fseventsd", ".Trashes", ".TemporaryItems",
         ".DS_Store", ".DocumentRevisions-V100", ".apDisk",
@@ -279,11 +284,18 @@ func planificar(nombre: String, ficheros: [String: Int64],
                     + "ficheros sueltos que no son del disco; los dejo estar y reanudo")
         }
 
+        // Lo que quedó dañado la vez anterior se vuelve a intentar aunque el
+        // tamaño cuadre: el fichero está, pero con huecos de ceros dentro.
+        let danadosAntes = leerMarcador(carpeta)
         var yaHechos: Set<String> = []
         var bytesYa: Int64 = 0
-        for (rel, tam) in dentro where ficheros[rel] == tam {
+        for (rel, tam) in dentro where ficheros[rel] == tam && !danadosAntes.contains(rel) {
             yaHechos.insert(rel)
             bytesYa += tam
+        }
+        if !danadosAntes.isEmpty {
+            registrar("PLAN \(nombre): «\(carpeta.lastPathComponent)» tenía "
+                    + "\(danadosAntes.count) ficheros dañados; los reintento")
         }
         if yaHechos.count == ficheros.count { return .duplicado(carpeta) }
         registrar("PLAN \(nombre): reanudo en «\(carpeta.lastPathComponent)» — "
@@ -306,6 +318,7 @@ func mapaDeCarpeta(_ carpeta: URL) -> [String: Int64] {
         guard let url = caso as? URL,
               let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               v.isRegularFile == true else { continue }
+        if url.lastPathComponent == Ajustes.marcadorDanados { continue }
         mapa[String(url.path.dropFirst(prefijo))] = Int64(v.fileSize ?? 0)
     }
     return mapa
@@ -566,6 +579,7 @@ final class Motor: ObservableObject {
         Vigilancia.discoActual = nombre
         defer { Vigilancia.copiando = false }
         try? FileManager.default.createDirectory(at: destino, withIntermediateDirectories: true)
+        await fuera { limpiarReintentos(destino) }
 
         var danados: [String: FicheroDanado] = [:]
         var pendientes = ficheros.filter { !yaHechos.contains(String($0.0.path.dropFirst(raiz))) }
@@ -598,15 +612,30 @@ final class Motor: ObservableObject {
                 let salida = destino.appendingPathComponent(relativa)
                 let primeraVez = pasada == 1
 
+                // En los reintentos escribimos a un fichero aparte y solo sustituimos
+                // al bueno si sale MEJOR. Si no, un tercer intento peor que el segundo
+                // te dejaría en el disco una copia peor de la que ya tenías.
+                let escribirEn = primeraVez ? salida : salida.appendingPathExtension("reintento")
+                let mejorHasta = danados[relativa]?.bytesMalos ?? Int64.max
+
                 let resultado: Result<ResultadoCopia, NSError> = await Task.detached(priority: .utility) {
                     do {
                         try FileManager.default.createDirectory(
                             at: salida.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        let r = try copiarFichero(origen, salida, tamano: tam) { trozo in
+                        let r = try copiarFichero(origen, escribirEn, tamano: tam) { trozo in
                             if primeraVez { Task { @MainActor in self.avanzar(bytes: trozo) } }
+                        }
+                        if !primeraVez {
+                            if r.salvado, r.bytesMalos < mejorHasta {
+                                try? FileManager.default.removeItem(at: salida)
+                                try? FileManager.default.moveItem(at: escribirEn, to: salida)
+                            } else {
+                                try? FileManager.default.removeItem(at: escribirEn)
+                            }
                         }
                         return .success(r)
                     } catch {
+                        if !primeraVez { try? FileManager.default.removeItem(at: escribirEn) }
                         return .failure(error as NSError)
                     }
                 }.value
@@ -614,6 +643,9 @@ final class Motor: ObservableObject {
                 switch resultado {
                 case .success(let r) where r.bytesMalos == 0:
                     danados[relativa] = nil                      // esta vez salió entero
+                    if !primeraVez {
+                        registrar("RESCATADO \(nombre): \(relativa) salió entero al intento \(pasada)")
+                    }
 
                 case .success(let r):
                     let anterior = danados[relativa]?.bytesMalos ?? Int64.max
@@ -662,6 +694,8 @@ final class Motor: ObservableObject {
         }
 
         poner(.verificando, "Comprobando «\(nombre)»…")
+        let paraMarcador = lista
+        await fuera { escribirMarcador(destino, danados: paraMarcador) }
         let copiados = await fuera { contarFicheros(destino) }
         let perdidos = lista.filter { !$0.salvado }.count
         let bien = lista.isEmpty && copiados == ficheros.count
@@ -825,6 +859,7 @@ func escanearCarpeta(_ base: URL, excluyendo: Set<String>) -> [DiscoPrevio] {
             at: carpeta, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) {
             for caso in paseo {
                 guard let url = caso as? URL,
+                      url.lastPathComponent != Ajustes.marcadorDanados,
                       let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                       v.isRegularFile == true else { continue }
                 n += 1
@@ -837,6 +872,33 @@ func escanearCarpeta(_ base: URL, excluyendo: Set<String>) -> [DiscoPrevio] {
                                   ficheros: n, bytes: bytes, fecha: fecha))
     }
     return salida.sorted { $0.fecha > $1.fecha }
+}
+
+/// Rutas relativas que quedaron dañadas en una copia anterior de esa carpeta.
+func leerMarcador(_ carpeta: URL) -> Set<String> {
+    let ruta = carpeta.appendingPathComponent(Ajustes.marcadorDanados)
+    guard let texto = try? String(contentsOf: ruta, encoding: .utf8) else { return [] }
+    return Set(texto.split(separator: "\n").map(String.init).filter { !$0.isEmpty })
+}
+
+func escribirMarcador(_ carpeta: URL, danados: [FicheroDanado]) {
+    let ruta = carpeta.appendingPathComponent(Ajustes.marcadorDanados)
+    guard !danados.isEmpty else {
+        try? FileManager.default.removeItem(at: ruta)   // ya está todo bien
+        return
+    }
+    let texto = danados.map(\.ruta).sorted().joined(separator: "\n") + "\n"
+    try? texto.write(to: ruta, atomically: true, encoding: .utf8)
+}
+
+/// Restos de un reintento que se quedó a medias porque la app murió.
+func limpiarReintentos(_ carpeta: URL) {
+    guard let paseo = FileManager.default.enumerator(at: carpeta,
+                                                     includingPropertiesForKeys: nil) else { return }
+    for caso in paseo {
+        guard let url = caso as? URL, url.pathExtension == "reintento" else { continue }
+        try? FileManager.default.removeItem(at: url)
+    }
 }
 
 func contarFicheros(_ carpeta: URL) -> Int {
